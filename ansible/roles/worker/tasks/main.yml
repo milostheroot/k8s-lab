@@ -1,0 +1,5 @@
+# kubelet.conf only exists once the node has joined, so it marks "done".
+- name: Join the cluster
+  ansible.builtin.command: "{{ hostvars[groups['control_plane'][0]].join_command.stdout }}"
+  args:
+    creates: /etc/kubernetes/kubelet.conf

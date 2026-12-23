@@ -1,0 +1,162 @@
+# OS preparation for a kubeadm node on Rocky Linux 9. Runs on EVERY node.
+# (This replaces the old k8s-prep.sh; same steps, but each one is idempotent.)
+
+# --- 1. Swap -----------------------------------------------------------------
+# The kubelet refuses to start with swap on (by default).
+- name: Turn swap off now
+  ansible.builtin.command: swapoff -a
+  when: ansible_swaptotal_mb > 0
+  changed_when: true
+
+- name: Keep swap off after reboot
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#].*\sswap\s.*)$'
+    replace: '# \1'
+
+# --- 2. Kernel modules -------------------------------------------------------
+# overlay      -> filesystem containerd uses for container image layers
+# br_netfilter -> lets iptables see traffic crossing Linux bridges (pod traffic)
+- name: Load kernel modules at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: |
+      overlay
+      br_netfilter
+    mode: "0644"
+
+- name: Load kernel modules now
+  ansible.builtin.command: modprobe {{ item }}
+  loop: [overlay, br_netfilter]
+  changed_when: false
+
+# --- 3. sysctl ---------------------------------------------------------------
+# Let bridged pod traffic hit iptables, and let the node route packets.
+- name: Kernel network settings
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/k8s.conf
+    content: |
+      net.bridge.bridge-nf-call-iptables  = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.ipv4.ip_forward                 = 1
+    mode: "0644"
+  notify: Apply sysctl
+
+- name: Apply sysctl settings before continuing
+  ansible.builtin.meta: flush_handlers
+
+# --- 4. SELinux and firewall (lab simplifications) ---------------------------
+# kubeadm's docs set SELinux to permissive so containers can reach the host
+# filesystem (needed by pod networking). Firewalld is turned off so we don't
+# have to open every Kubernetes/Calico port by hand. Fine for a lab only.
+- name: SELinux permissive now
+  ansible.builtin.command: setenforce 0
+  when: ansible_selinux.status == "enabled" and ansible_selinux.mode == "enforcing"
+  changed_when: true
+
+- name: SELinux permissive after reboot
+  ansible.builtin.lineinfile:
+    path: /etc/selinux/config
+    regexp: '^SELINUX='
+    line: SELINUX=permissive
+
+- name: Check whether firewalld is installed
+  ansible.builtin.service_facts:
+
+- name: Disable firewalld
+  ansible.builtin.systemd:
+    name: firewalld
+    state: stopped
+    enabled: false
+  when: "'firewalld.service' in ansible_facts.services"
+
+# --- 5. Name resolution ------------------------------------------------------
+# Let the nodes find each other by name on the host-only network.
+- name: Node names in /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} k8s-lab nodes"
+    block: |
+      {% for h in groups['k8s'] %}
+      {{ hostvars[h].node_ip }} {{ h }}
+      {% endfor %}
+
+# --- 6. containerd (container runtime) ---------------------------------------
+# Rocky has no containerd package of its own; Docker's repo provides one.
+- name: Docker CE repository (for containerd)
+  ansible.builtin.yum_repository:
+    name: docker-ce-stable
+    description: Docker CE Stable
+    baseurl: https://download.docker.com/linux/centos/$releasever/$basearch/stable
+    gpgcheck: true
+    gpgkey: https://download.docker.com/linux/centos/gpg
+
+- name: Install containerd and iproute-tc (kubeadm preflight wants tc)
+  ansible.builtin.dnf:
+    name: [containerd.io, iproute-tc]
+    state: present
+
+# Generate the default config, then switch to the systemd cgroup driver so
+# containerd and the kubelet agree on who manages cgroups (systemd does).
+# The package ships a minimal config with CRI disabled, so we replace it.
+- name: Check containerd uses systemd cgroups
+  ansible.builtin.command: grep -q 'SystemdCgroup = true' /etc/containerd/config.toml
+  register: cgroup_check
+  changed_when: false
+  failed_when: false
+
+- name: Write default containerd config with systemd cgroups
+  ansible.builtin.shell: |
+    set -o pipefail
+    containerd config default | sed 's/SystemdCgroup = false/SystemdCgroup = true/' > /etc/containerd/config.toml
+    grep -q 'SystemdCgroup = true' /etc/containerd/config.toml
+  when: cgroup_check.rc != 0
+  changed_when: true
+  notify: Restart containerd
+
+- name: Start containerd
+  ansible.builtin.systemd:
+    name: containerd
+    state: started
+    enabled: true
+
+- name: Restart containerd now if its config changed
+  ansible.builtin.meta: flush_handlers
+
+# --- 7. kubelet, kubeadm, kubectl --------------------------------------------
+# "exclude" stops a plain 'dnf update' from upgrading Kubernetes by accident;
+# upgrades should be done deliberately with kubeadm.
+- name: Kubernetes package repository
+  ansible.builtin.yum_repository:
+    name: kubernetes
+    description: Kubernetes
+    baseurl: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_minor }}/rpm/"
+    gpgcheck: true
+    gpgkey: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_minor }}/rpm/repodata/repomd.xml.key"
+    exclude: [kubelet, kubeadm, kubectl, cri-tools, kubernetes-cni]
+
+- name: Install kubelet, kubeadm and kubectl {{ kubernetes_version }}
+  ansible.builtin.dnf:
+    name:
+      - "kubelet-{{ kubernetes_version }}"
+      - "kubeadm-{{ kubernetes_version }}"
+      - "kubectl-{{ kubernetes_version }}"
+    disable_excludes: kubernetes
+    state: present
+
+# Every VM has the same NAT address (10.0.2.15) on its first NIC. Tell the
+# kubelet to use the host-only IP instead, or all nodes would register with
+# the same address.
+- name: Pin the kubelet to the host-only IP
+  ansible.builtin.copy:
+    dest: /etc/sysconfig/kubelet
+    content: "KUBELET_EXTRA_ARGS=--node-ip={{ node_ip }}\n"
+    mode: "0644"
+  register: kubelet_args
+
+# The kubelet restarts in a loop until 'kubeadm init/join' runs. That's normal.
+- name: Enable the kubelet
+  ansible.builtin.systemd:
+    name: kubelet
+    enabled: true
+    state: "{{ 'restarted' if kubelet_args.changed else 'started' }}"

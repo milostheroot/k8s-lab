@@ -1,0 +1,12 @@
+# Vagrant machine state, including the VMs' SSH keys and the generated lab key
+.vagrant/
+
+# Cluster admin credentials saved by 'vagrant up'. Never commit this.
+kubeconfig
+
+# Lab scratch state (active scenario, CoreDNS backup)
+practice/.state/
+
+# Personal exercises, not part of the shared lab
+terraform/
+k8s-prep.sh

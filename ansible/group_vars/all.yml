@@ -1,0 +1,12 @@
+# One place for every version and network setting. Change here, not in the roles.
+
+kubernetes_version: "1.36.5"        # exact version installed on every node
+kubernetes_minor: "v1.36"           # picks the package repo (pkgs.k8s.io)
+calico_version: "v3.31.0"
+
+pod_cidr: "10.244.0.0/16"           # pod IPs (must not overlap the networks below)
+service_cidr: "10.96.0.0/12"        # ClusterIP Service IPs
+node_cidr: "192.168.155.0/24"       # the host-only network the nodes share
+
+# Every VM also has a NAT NIC with the SAME address (10.0.2.15). Anything that
+# auto-detects "the node IP" would pick that one, so we always pin node_ip.
