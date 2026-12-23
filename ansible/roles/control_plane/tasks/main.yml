@@ -29,21 +29,28 @@
 
 # --- Calico (pod network) ----------------------------------------------------
 # Nodes stay NotReady until a network plugin (CNI) is installed.
+# Looks for the operator AND its resource types, so a half-finished run gets repaired
 - name: Check whether the Tigera operator is installed
-  ansible.builtin.command: kubectl get namespace tigera-operator
-  register: tigera_ns
+  ansible.builtin.command: >
+    kubectl get --namespace tigera-operator
+    deployment/tigera-operator crd/installations.operator.tigera.io crd/whiskers.operator.tigera.io
+  register: tigera_check
   changed_when: false
   failed_when: false
 
-# --server-side: the operator's CRDs are too big for a normal 'kubectl apply'
+# Two files: the resource types (CRDs) and the operator that uses them.
+# --server-side: some CRDs are too big for a normal 'kubectl apply'
 - name: Install the Tigera operator (Calico {{ calico_version }})
   ansible.builtin.command: >
     kubectl apply --server-side --force-conflicts
-    -f https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/tigera-operator.yaml
-  when: tigera_ns.rc != 0
+    -f {{ calico_manifests }}/operator-crds.yaml
+    -f {{ calico_manifests }}/tigera-operator.yaml
+  vars:
+    calico_manifests: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests"
+  when: tigera_check.rc != 0
   changed_when: true
 
-- name: Wait for the operator's resource types to exist
+- name: Wait for the operator's resource types to be usable
   ansible.builtin.command: kubectl wait --for=condition=Established crd --all --timeout=120s
   changed_when: false
 
@@ -52,11 +59,20 @@
     src: calico-resources.yaml.j2
     dest: /etc/kubernetes/calico-resources.yaml
     mode: "0644"
+  register: calico_settings
 
+- name: Check whether the Calico settings were applied before
+  ansible.builtin.command: kubectl get installation/default apiserver/default goldmane/default whisker/default
+  register: calico_applied
+  changed_when: false
+  failed_when: false
+
+# Only when needed: the operator fills in defaults on these objects, so a plain
+# re-apply would strip them and report a change on every run.
 - name: Apply the Calico settings
   ansible.builtin.command: kubectl apply -f /etc/kubernetes/calico-resources.yaml
-  register: calico_apply
-  changed_when: "'created' in calico_apply.stdout or 'configured' in calico_apply.stdout"
+  when: calico_settings.changed or calico_applied.rc != 0
+  changed_when: true
 
 - name: Wait for the control-plane node to be Ready (Calico is up)
   ansible.builtin.command: kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=600s
