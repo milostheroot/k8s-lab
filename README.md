@@ -70,8 +70,8 @@ Then open http://192.168.155.11:31000 and read [practice/README.md](practice/REA
 
 | Command | What it does |
 |---|---|
-| `vagrant halt` | Shut the VMs down. The cluster comes back on `vagrant up`. |
-| `vagrant up` | Start them again. Doesn't re-run Ansible. |
+| `./cluster.sh stop` | Clean shutdown: drain the workers, power them off, then the control-plane. |
+| `./cluster.sh start` | Boot the VMs, uncordon the workers, wait until the apps are up. |
 | `vagrant provision` | Re-run Ansible. Safe: every step checks first, so a healthy cluster is left alone. |
 | `vagrant ssh worker2` | Shell on a node. |
 | `vagrant destroy -f && vagrant up` | Start over from nothing. |
@@ -89,6 +89,19 @@ Then open http://192.168.155.11:31000 and read [practice/README.md](practice/REA
 
 Every task is idempotent: it checks the current state and only changes what's different.
 For example, `kubeadm init` only runs if `/etc/kubernetes/admin.conf` doesn't exist yet.
+
+### Stopping and starting
+
+`cluster.sh` is a small wrapper around two playbooks, `ansible/cluster-stop.yml` and
+`ansible/cluster-start.yml`. On Windows, run it in Git Bash. Your data on volumes is kept.
+
+- Use the pair together: after a `stop`, the workers stay cordoned until `./cluster.sh start`.
+- `stop` refuses to run if a node isn't Ready (for example during scenario 08). Fix the node
+  or run `./lab.sh reset` first.
+- `stop` also refuses if you left a bare pod running (one made with `kubectl run`), because
+  nothing would recreate it. Delete it and try again.
+- `start` uncordons every worker, including any that you cordoned yourself.
+- In a hurry, `vagrant halt` and `vagrant up` also work, just without the drain.
 
 ## Troubleshooting
 

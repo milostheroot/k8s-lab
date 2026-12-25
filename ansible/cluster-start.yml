@@ -1,0 +1,79 @@
+# Brings the cluster back after cluster-stop.yml. The VMs must already be on.
+# Run it from your PC with:  ./cluster.sh start
+
+- name: 1. Wait for the machines
+  hosts: k8s
+  gather_facts: false
+  tasks:
+    - name: Wait until the node answers
+      ansible.builtin.wait_for_connection:
+        timeout: 180
+
+    # Linux makes a new ID at every boot. Used below to spot outdated node status.
+    - name: Read this boot's ID
+      ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
+      register: boot_id
+      changed_when: false
+
+- name: 2. Wait for Kubernetes and allow pods on the workers again
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Wait for the API server
+      ansible.builtin.command: kubectl get --raw /readyz
+      register: api
+      until: api.rc == 0
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    # Right after a start, Kubernetes still shows each node's status from BEFORE the
+    # shutdown. Matching boot IDs prove the node has reported in since it booted.
+    - name: Wait until every node has reported in since it booted
+      ansible.builtin.command: "kubectl get node {{ item }} -o jsonpath={.status.nodeInfo.bootID}"
+      register: reported
+      until: reported.stdout == hostvars[item].boot_id.stdout
+      retries: 60
+      delay: 5
+      loop: "{{ groups['k8s'] }}"
+      changed_when: false
+
+    - name: Wait for every node to be Ready
+      ansible.builtin.command: kubectl wait --for=condition=Ready node --all --timeout=300s
+      changed_when: false
+
+    - name: Uncordon the workers (pods may run there again)
+      ansible.builtin.command: kubectl uncordon {{ item }}
+      loop: "{{ groups['workers'] }}"
+      register: uncordon
+      changed_when: "'already uncordoned' not in uncordon.stdout"
+
+    # Only a warning if this fails: you may have stopped in the middle of a break/fix
+    # scenario, and then an app is supposed to be broken.
+    - name: Wait for the apps to come back
+      ansible.builtin.shell: |
+        set -o pipefail
+        kubectl wait --for=condition=Available deployment --all --all-namespaces --timeout=300s || exit 1
+        kubectl get statefulset -A --no-headers -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name |
+        while read -r ns name; do
+          kubectl -n "$ns" rollout status "statefulset/$name" --timeout=120s || exit 1
+        done
+      register: apps
+      changed_when: false
+      failed_when: false
+
+    - name: Show the nodes
+      ansible.builtin.command: kubectl get nodes
+      register: nodes
+      changed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ nodes.stdout_lines + [apps_message] }}"
+      vars:
+        apps_message: >-
+          {{ 'All apps are up.' if apps.rc == 0
+          else 'Some apps are NOT up (normal if a break/fix scenario is active). See: kubectl get pods -A' }}
